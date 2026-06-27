@@ -362,22 +362,22 @@ extern const char *type_name_short[(int) VarType::Count];
 extern const uint32_t type_size   [(int) VarType::Count];
 
 /// Fixed-width, length-tagged storage for the per-VarType name tables that the
-/// IR formatters consult on the hot codegen path. Entries must be shorter than
-/// 6 characters or they will be truncated.
-template <size_t N> struct NameTable {
-    char data[N][8];
+/// IR formatters consult on the hot codegen path. The final byte of each row
+/// stores the entry length.
+template <size_t N, size_t Width = 8> struct NameTable {
+    char data[N][Width];
     constexpr NameTable(const char *const (&src)[N]) : data{} {
         for (size_t i = 0; i < N; ++i) {
             size_t j = 0;
-            for (; j < 8 && src[i][j] != '\0'; ++j) // j < 8: never write OOB
+            for (; j < Width - 1 && src[i][j] != '\0'; ++j)
                 data[i][j] = src[i][j];
 
 #if !defined(NDEBUG)
-            if (j > 6)
-                throw "NameTable entry exceeds 6 characters";
+            if (j > Width - 2)
+                throw "NameTable entry exceeds storage width";
 #endif
 
-            data[i][7] = (char) j; // length tag in byte 7
+            data[i][Width - 1] = (char) j;
         }
     }
     constexpr const char *operator[](size_t i) const { return data[i]; }
@@ -394,6 +394,8 @@ extern const NameTable<(size_t) VarType::Count> type_name_ptx_bin2;
 extern const NameTable<(size_t) VarType::Count> type_name_metal;
 extern const NameTable<(size_t) VarType::Count> type_name_metal_bin;
 extern const NameTable<(size_t) VarType::Count> type_prefix;
+extern const NameTable<(size_t) VarType::Count, 16> type_name_amd;
+extern const NameTable<(size_t) VarType::Count, 16> type_name_amd_bin;
 extern const char *type_size_str        [(int) VarType::Count];
 extern const char type_mangle           [(int) VarType::Count];
 

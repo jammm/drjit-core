@@ -166,6 +166,14 @@ public:
     void fmt_cuda(size_t nargs, size_t fmt_len, const char *fmt, ...);
 #endif
 
+#if defined(DRJIT_ENABLE_AMD)
+    /**
+     * \brief AMD/HIP-specific formatting routine. Its syntax is described at
+     * the top of amd_eval.cpp.
+     */
+    void fmt_amd(size_t nargs, size_t fmt_len, const char *fmt, ...);
+#endif
+
 #if defined(DRJIT_ENABLE_METAL)
     /**
      * \brief Metal-specific formatting routine. Its syntax is described at

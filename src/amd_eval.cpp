@@ -1,6 +1,29 @@
-/*
-    src/amd_eval.cpp -- AMD/HIP source code generation via HIPRTC
-*/
+/**
+ * This file contains the logic that assembles AMD/HIP C++ source code from a
+ * recorded Dr.Jit computation graph. It uses the same small template-engine
+ * convention as the CUDA and Metal backends.
+ *
+ * Its format interface supports the following format string characters.
+ *
+ *  Format  Input          Example result    Description
+ * --------------------------------------------------------------------------
+ *  $u      uint32_t      `1234`             Decimal number (32 bit)
+ * --------------------------------------------------------------------------
+ *  $Q      uint64_t      `00000000000004d2` Hex. number, 0-filled (64 bit)
+ * --------------------------------------------------------------------------
+ *  $s      const char *  `foo`              Zero-terminated string
+ * --------------------------------------------------------------------------
+ *  $t      Variable      `float`            Variable type
+ * --------------------------------------------------------------------------
+ *  $b      Variable      `uint32_t`         Variable type, binary format
+ * --------------------------------------------------------------------------
+ *  $v      Variable      `r1234`            Variable name
+ * --------------------------------------------------------------------------
+ *  $l      Variable      `drjit_bits...`    Literal value expression
+ * --------------------------------------------------------------------------
+ *  $o      Variable      `2`                Index into ``params[]``
+ * --------------------------------------------------------------------------
+ */
 
 #include "eval.h"
 
@@ -32,6 +55,8 @@
 #  include <hiprt/hiprt.h>
 #endif
 
+#include "amd_eval.h"
+
 #if defined(DRJIT_ENABLE_HIPRT)
 static std::vector<hiprtFuncNameSet> amd_kernel_func_name_sets;
 static uint32_t amd_kernel_num_geom_types = 1;
@@ -40,25 +65,7 @@ static std::string amd_kernel_device_source;
 #endif
 
 static const char *jitc_amd_type(VarType vt) {
-    switch (vt) {
-        case VarType::Void:    return "void";
-        case VarType::Bool:    return "bool";
-        case VarType::Int8:    return "int8_t";
-        case VarType::UInt8:   return "uint8_t";
-        case VarType::Int16:   return "int16_t";
-        case VarType::UInt16:  return "uint16_t";
-        case VarType::Int32:   return "int32_t";
-        case VarType::UInt32:  return "uint32_t";
-        case VarType::Int64:   return "int64_t";
-        case VarType::UInt64:  return "uint64_t";
-        case VarType::Pointer: return "uintptr_t";
-        case VarType::Float16: return "__half";
-        case VarType::Float32: return "float";
-        case VarType::Float64: return "double";
-        default:
-            jitc_fail("jitc_amd_type(): unsupported variable type %u.",
-                      (uint32_t) vt);
-    }
+    return type_name_amd[(uint32_t) vt];
 }
 
 static const char *jitc_amd_type(const Variable *v) {
@@ -92,96 +99,28 @@ static const char *jitc_amd_zero(VarType vt) {
     }
 }
 
-static uint32_t jitc_amd_param_slot(const Variable *v) {
-    return v->param_offset / (uint32_t) sizeof(void *);
-}
-
-static void jitc_amd_var(const Variable *v) {
-    buffer.fmt("r%u", v->reg_index);
-}
-
-static void jitc_amd_literal(const Variable *v) {
-    VarType vt = (VarType) v->type;
-    switch (vt) {
-        case VarType::Bool:
-            buffer.fmt("%s", v->literal ? "true" : "false");
-            break;
-
-        case VarType::Float16:
-            buffer.fmt("__ushort_as_half((unsigned short) 0x%xu)",
-                       (uint32_t) v->literal & 0xffffu);
-            break;
-
-        case VarType::Float32:
-            buffer.fmt("drjit_bits_to_float(0x%xu)",
-                       (uint32_t) v->literal);
-            break;
-
-        case VarType::Float64:
-            buffer.fmt("drjit_bits_to_double(0x%llxull)",
-                       (unsigned long long) v->literal);
-            break;
-
-        case VarType::Pointer:
-            buffer.fmt("(uintptr_t) 0x%llxull",
-                       (unsigned long long) v->literal);
-            break;
-
-        case VarType::Int8:
-        case VarType::Int16:
-        case VarType::Int32:
-        case VarType::Int64:
-            buffer.fmt("(%s) %lld", jitc_amd_type(v),
-                       (long long) v->literal);
-            break;
-
-        case VarType::UInt8:
-        case VarType::UInt16:
-        case VarType::UInt32:
-        case VarType::UInt64:
-            buffer.fmt("(%s) %lluull", jitc_amd_type(v),
-                       (unsigned long long) v->literal);
-            break;
-
-        default:
-            jitc_fail("jitc_amd_literal(): unsupported literal type %u.",
-                      (uint32_t) vt);
-    }
-}
-
-static void jitc_amd_emit_decl(const Variable *v) {
-    buffer.fmt("%s ", jitc_amd_type(v));
-    jitc_amd_var(v);
-    buffer.put(" = ");
-}
-
 static void jitc_amd_render_binary(Variable *v, const char *op) {
     Variable *a0 = jitc_var(v->dep[0]),
              *a1 = jitc_var(v->dep[1]);
-    jitc_amd_emit_decl(v);
-    jitc_amd_var(a0);
-    buffer.fmt(" %s ", op);
-    jitc_amd_var(a1);
-    buffer.put(";\n");
+    fmt("$t $v = ", v, v);
+    fmt("$v $s $v;\n", a0, op, a1);
 }
 
 static void jitc_amd_render_unary(Variable *v, const char *op) {
     Variable *a0 = jitc_var(v->dep[0]);
-    jitc_amd_emit_decl(v);
-    buffer.fmt("%s", op);
-    jitc_amd_var(a0);
-    buffer.put(";\n");
+    fmt("$t $v = ", v, v);
+    fmt("$s$v;\n", op, a0);
 }
 
 static void jitc_amd_render_call(Variable *v, const char *fn, uint32_t n_args) {
-    jitc_amd_emit_decl(v);
-    buffer.fmt("%s(", fn);
+    fmt("$t $v = ", v, v);
+    fmt("$s(", fn);
     for (uint32_t i = 0; i < n_args; ++i) {
         if (i)
-            buffer.put(", ");
-        jitc_amd_var(jitc_var(v->dep[i]));
+            put(", ");
+        fmt("$v", jitc_var(v->dep[i]));
     }
-    buffer.put(");\n");
+    put(");\n");
 }
 
 static void jitc_amd_render_float_call(Variable *v, const char *fn_half,
@@ -197,31 +136,31 @@ static void jitc_amd_render_float_call(Variable *v, const char *fn_half,
 
 static void jitc_amd_render_round(Variable *v, const char *fn) {
     Variable *a0 = jitc_var(v->dep[0]);
-    jitc_amd_emit_decl(v);
+    fmt("$t $v = ", v, v);
     if (jitc_is_half(v)) {
         const char *fn_half =
             strcmp(fn, "ceil") == 0  ? "drjit_ceil"  :
             strcmp(fn, "floor") == 0 ? "drjit_floor" :
             strcmp(fn, "rint") == 0  ? "drjit_rint"  : "drjit_trunc";
-        buffer.fmt("%s(", fn_half);
-        jitc_amd_var(a0);
-        buffer.put(")");
+        fmt("$s(", fn_half);
+        fmt("$v", a0);
+        put(")");
     } else if (jitc_is_float(v)) {
-        buffer.fmt("%s(", jitc_is_single(v) ? (strcmp(fn, "ceil") == 0  ? "ceilf"  :
+        fmt("$s(", jitc_is_single(v) ? (strcmp(fn, "ceil") == 0  ? "ceilf"  :
                                                strcmp(fn, "floor") == 0 ? "floorf" :
                                                strcmp(fn, "rint") == 0  ? "rintf"  : "truncf")
                                            : fn);
-        jitc_amd_var(a0);
-        buffer.put(")");
+        fmt("$v", a0);
+        put(")");
     } else if ((VarKind) v->kind == VarKind::Trunc) {
-        buffer.fmt("(%s) ", jitc_amd_type(v));
-        jitc_amd_var(a0);
+        fmt("($t) ", v);
+        fmt("$v", a0);
     } else {
-        buffer.fmt("(%s) %s(", jitc_amd_type(v), fn);
-        jitc_amd_var(a0);
-        buffer.put(")");
+        fmt("($t) $s(", v, fn);
+        fmt("$v", a0);
+        put(")");
     }
-    buffer.put(";\n");
+    put(";\n");
 }
 
 static void jitc_amd_render_array(Variable *v, Variable *pred) {
@@ -230,42 +169,38 @@ static void jitc_amd_render_array(Variable *v, Variable *pred) {
         return;
     }
 
-    buffer.fmt("%s arr_%u[%u];\n", jitc_amd_type(v), v->reg_index,
-               (uint32_t) v->array_length);
+    fmt("$t arr_$u[$u];\n", v, v->reg_index,
+        (uint32_t) v->array_length);
 }
 
 static void jitc_amd_render_array_init(Variable *v, Variable *pred,
                                        Variable *value) {
     v->reg_index = pred->reg_index;
 
-    buffer.fmt("for (uint32_t _i = 0; _i < %uu; ++_i)\n"
-               "    arr_%u[_i] = r%u;\n",
-               (uint32_t) v->array_length, v->reg_index, value->reg_index);
+    fmt("for (uint32_t _i = 0; _i < $uu; ++_i)\n"
+        "    arr_$u[_i] = $v;\n",
+        (uint32_t) v->array_length, v->reg_index, value);
 }
 
 static void jitc_amd_render_array_read(Variable *v, Variable *source,
                                        Variable *mask, Variable *offset) {
     if (!mask->is_literal())
-        buffer.fmt("%s r%u = (%s) (%s);\n", jitc_amd_type(v), v->reg_index,
-                   jitc_amd_type(v), jitc_amd_zero((VarType) v->type));
+        fmt("$t $v = ($t) ($s);\n", v, v, v,
+            jitc_amd_zero((VarType) v->type));
 
     if (offset) {
         if (!mask->is_literal())
-            buffer.fmt("if (r%u) r%u = arr_%u[r%u];\n",
-                       mask->reg_index, v->reg_index, source->reg_index,
-                       offset->reg_index);
+            fmt("if ($v) $v = arr_$u[$v];\n",
+                mask, v, source->reg_index, offset);
         else
-            buffer.fmt("%s r%u = arr_%u[r%u];\n", jitc_amd_type(v),
-                       v->reg_index, source->reg_index, offset->reg_index);
+            fmt("$t $v = arr_$u[$v];\n", v, v, source->reg_index, offset);
     } else {
         if (!mask->is_literal())
-            buffer.fmt("if (r%u) r%u = arr_%u[%u];\n",
-                       mask->reg_index, v->reg_index, source->reg_index,
-                       (uint32_t) v->literal);
+            fmt("if ($v) $v = arr_$u[$u];\n",
+                mask, v, source->reg_index, (uint32_t) v->literal);
         else
-            buffer.fmt("%s r%u = arr_%u[%u];\n", jitc_amd_type(v),
-                       v->reg_index, source->reg_index,
-                       (uint32_t) v->literal);
+            fmt("$t $v = arr_$u[$u];\n",
+                v, v, source->reg_index, (uint32_t) v->literal);
     }
 }
 
@@ -280,28 +215,24 @@ static void jitc_amd_render_array_write(Variable *v, Variable *target,
 
     if (copy) {
         target_buffer = jitc_array_buffer(v)->reg_index;
-        buffer.fmt("for (uint32_t _i = 0; _i < %uu; ++_i)\n"
-                   "    arr_%u[_i] = arr_%u[_i];\n",
-                   (uint32_t) v->array_length, target_buffer,
-                   target->reg_index);
+        fmt("for (uint32_t _i = 0; _i < $uu; ++_i)\n"
+            "    arr_$u[_i] = arr_$u[_i];\n",
+            (uint32_t) v->array_length, target_buffer, target->reg_index);
     }
 
     if (offset) {
         if (!mask->is_literal())
-            buffer.fmt("if (r%u) arr_%u[r%u] = r%u;\n",
-                       mask->reg_index, target_buffer, offset->reg_index,
-                       value->reg_index);
+            fmt("if ($v) arr_$u[$v] = $v;\n",
+                mask, target_buffer, offset, value);
         else
-            buffer.fmt("arr_%u[r%u] = r%u;\n", target_buffer,
-                       offset->reg_index, value->reg_index);
+            fmt("arr_$u[$v] = $v;\n", target_buffer, offset, value);
     } else {
         if (!mask->is_literal())
-            buffer.fmt("if (r%u) arr_%u[%u] = r%u;\n",
-                       mask->reg_index, target_buffer, (uint32_t) v->literal,
-                       value->reg_index);
+            fmt("if ($v) arr_$u[$u] = $v;\n",
+                mask, target_buffer, (uint32_t) v->literal, value);
         else
-            buffer.fmt("arr_%u[%u] = r%u;\n", target_buffer,
-                       (uint32_t) v->literal, value->reg_index);
+            fmt("arr_$u[$u] = $v;\n",
+                target_buffer, (uint32_t) v->literal, value);
     }
 
     v->reg_index = target_buffer;
@@ -310,36 +241,32 @@ static void jitc_amd_render_array_write(Variable *v, Variable *target,
 static void jitc_amd_render_array_select(Variable *v, Variable *mask,
                                          Variable *t, Variable *f) {
     uint32_t reg_index = jitc_array_buffer(v)->reg_index;
-    buffer.fmt("if (r%u) {\n"
-               "    for (uint32_t _i = 0; _i < %uu; ++_i)\n"
-               "        arr_%u[_i] = arr_%u[_i];\n"
-               "} else {\n"
-               "    for (uint32_t _i = 0; _i < %uu; ++_i)\n"
-               "        arr_%u[_i] = arr_%u[_i];\n"
-               "}\n",
-               mask->reg_index,
-               (uint32_t) f->array_length, reg_index, t->reg_index,
-               (uint32_t) f->array_length, reg_index, f->reg_index);
+    fmt("if ($v) {\n"
+        "    for (uint32_t _i = 0; _i < $uu; ++_i)\n"
+        "        arr_$u[_i] = arr_$u[_i];\n"
+        "} else {\n"
+        "    for (uint32_t _i = 0; _i < $uu; ++_i)\n"
+        "        arr_$u[_i] = arr_$u[_i];\n"
+        "}\n",
+        mask,
+        (uint32_t) f->array_length, reg_index, t->reg_index,
+        (uint32_t) f->array_length, reg_index, f->reg_index);
 
     v->reg_index = reg_index;
 }
 
-static void jitc_amd_render_array_memcpy_in(const Variable *v,
-                                            uint32_t slot) {
-    buffer.fmt("%s arr_%u[%u];\n", jitc_amd_type(v), v->reg_index,
-               (uint32_t) v->array_length);
-    buffer.fmt("for (uint32_t _i = 0; _i < %uu; ++_i)\n"
-               "    arr_%u[_i] = ((const %s *) params[%u])[_i * size + r0];\n",
-               (uint32_t) v->array_length, v->reg_index, jitc_amd_type(v),
-               slot);
+static void jitc_amd_render_array_memcpy_in(const Variable *v) {
+    fmt("$t arr_$u[$u];\n", v, v->reg_index,
+        (uint32_t) v->array_length);
+    fmt("for (uint32_t _i = 0; _i < $uu; ++_i)\n"
+        "    arr_$u[_i] = ((const $t *) params[$o])[_i * size + r0];\n",
+        (uint32_t) v->array_length, v->reg_index, v, v);
 }
 
-static void jitc_amd_render_array_memcpy_out(const Variable *v,
-                                             uint32_t slot) {
-    buffer.fmt("for (uint32_t _i = 0; _i < %uu; ++_i)\n"
-               "    ((%s *) params[%u])[_i * size + r0] = arr_%u[_i];\n",
-               (uint32_t) v->array_length, jitc_amd_type(v), slot,
-               v->reg_index);
+static void jitc_amd_render_array_memcpy_out(const Variable *v) {
+    fmt("for (uint32_t _i = 0; _i < $uu; ++_i)\n"
+        "    (($t *) params[$o])[_i * size + r0] = arr_$u[_i];\n",
+        (uint32_t) v->array_length, v, v, v->reg_index);
 }
 
 static void jitc_amd_render_bitwise_float_binary(Variable *v,
@@ -348,13 +275,12 @@ static void jitc_amd_render_bitwise_float_binary(Variable *v,
              *a1 = jitc_var(v->dep[1]);
     const char *bt = type_size[v->type] == 8 ? "uint64_t" :
                      type_size[v->type] == 4 ? "uint32_t" : "uint16_t";
-    jitc_amd_emit_decl(v);
-    buffer.fmt("drjit_bitcast<%s>((%s) (drjit_bitcast<%s>(", jitc_amd_type(v),
-               bt, bt);
-    jitc_amd_var(a0);
-    buffer.fmt(") %s drjit_bitcast<%s>(", op, bt);
-    jitc_amd_var(a1);
-    buffer.put(")));\n");
+    fmt("$t $v = ", v, v);
+    fmt("drjit_bitcast<$t>(($s) (drjit_bitcast<$s>(", v, bt, bt);
+    fmt("$v", a0);
+    fmt(") $s drjit_bitcast<$s>(", op, bt);
+    fmt("$v", a1);
+    put(")));\n");
 }
 
 static void jitc_amd_render_bitwise_float_unary(Variable *v,
@@ -362,11 +288,11 @@ static void jitc_amd_render_bitwise_float_unary(Variable *v,
     Variable *a = jitc_var(v->dep[0]);
     const char *bt = type_size[v->type] == 8 ? "uint64_t" :
                      type_size[v->type] == 4 ? "uint32_t" : "uint16_t";
-    jitc_amd_emit_decl(v);
-    buffer.fmt("drjit_bitcast<%s>((%s) (%sdrjit_bitcast<%s>(",
-               jitc_amd_type(v), bt, op, bt);
-    jitc_amd_var(a);
-    buffer.put(")));\n");
+    fmt("$t $v = ", v, v);
+    fmt("drjit_bitcast<$t>(($s) ($sdrjit_bitcast<$s>(",
+        v, bt, op, bt);
+    fmt("$v", a);
+    put(")));\n");
 }
 
 static void jitc_amd_render_gather(Variable *v) {
@@ -375,21 +301,20 @@ static void jitc_amd_render_gather(Variable *v) {
     Variable *mask  = jitc_var(v->dep[2]);
     bool is_unmasked = mask->is_literal() && mask->literal == 1;
 
-    jitc_amd_emit_decl(v);
+    fmt("$t $v = ", v, v);
     if (!is_unmasked) {
-        jitc_amd_var(mask);
-        buffer.put(" ? ");
+        fmt("$v", mask);
+        put(" ? ");
     }
-    buffer.fmt("((const %s *) (uintptr_t) ", jitc_amd_type(v));
-    jitc_amd_var(src);
-    buffer.put(")[");
-    jitc_amd_var(index);
-    buffer.put("]");
+    fmt("((const $t *) (uintptr_t) ", v);
+    fmt("$v", src);
+    put(")[");
+    fmt("$v", index);
+    put("]");
     if (!is_unmasked) {
-        buffer.fmt(" : (%s) (%s)", jitc_amd_type(v),
-                   jitc_amd_zero((VarType) v->type));
+        fmt(" : ($t) ($s)", v, jitc_amd_zero((VarType) v->type));
     }
-    buffer.put(";\n");
+    put(";\n");
 }
 
 static void jitc_amd_render_gather_packet(Variable *v) {
@@ -405,39 +330,38 @@ static void jitc_amd_render_gather_packet(Variable *v) {
              id = v->reg_index;
 
     for (uint32_t i = 0; i < count; ++i) {
-        buffer.fmt("%s r%u_out_%u = (%s) (%s);\n",
-                   jitc_amd_type(v), id, i, jitc_amd_type(v),
-                   jitc_amd_zero(vt));
+        fmt("$t r$u_out_$u = ($t) ($s);\n",
+            v, id, i, v, jitc_amd_zero(vt));
     }
 
     if (!is_unmasked) {
-        buffer.put("if (");
-        jitc_amd_var(mask);
-        buffer.put(") {\n");
+        put("if (");
+        fmt("$v", mask);
+        put(") {\n");
     } else {
-        buffer.put("{\n");
+        put("{\n");
     }
 
-    buffer.fmt("const uint8_t *_packet_%u = "
-               "(const uint8_t *) (uintptr_t) ", id);
-    jitc_amd_var(ptr);
-    buffer.put(" + (uintptr_t) ");
-    jitc_amd_var(index);
-    buffer.fmt(" * %uu;\n", total_bytes);
+    fmt("const uint8_t *_packet_$u = "
+        "(const uint8_t *) (uintptr_t) ", id);
+    fmt("$v", ptr);
+    put(" + (uintptr_t) ");
+    fmt("$v", index);
+    fmt(" * $uu;\n", total_bytes);
 
     for (uint32_t i = 0; i < count; ++i) {
         if (vt == VarType::Bool) {
-            buffer.fmt("r%u_out_%u = *((const uint8_t *) "
-                       "(_packet_%u + %uu)) != 0;\n",
-                       id, i, id, i * tsize);
+            fmt("r$u_out_$u = *((const uint8_t *) "
+                "(_packet_$u + $uu)) != 0;\n",
+                id, i, id, i * tsize);
         } else {
-            buffer.fmt("r%u_out_%u = *((const %s *) "
-                       "(_packet_%u + %uu));\n",
-                       id, i, jitc_amd_type(v), id, i * tsize);
+            fmt("r$u_out_$u = *((const $t *) "
+                "(_packet_$u + $uu));\n",
+                id, i, v, id, i * tsize);
         }
     }
 
-    buffer.put("}\n");
+    put("}\n");
 }
 
 static void jitc_amd_render_scatter_packet(Variable *v) {
@@ -460,34 +384,34 @@ static void jitc_amd_render_scatter_packet(Variable *v) {
         vt == VarType::Bool ? "uint8_t" : jitc_amd_type(v0);
 
     if (!is_unmasked) {
-        buffer.put("if (");
-        jitc_amd_var(mask);
-        buffer.put(") {\n");
+        put("if (");
+        fmt("$v", mask);
+        put(") {\n");
     } else {
-        buffer.put("{\n");
+        put("{\n");
     }
 
-    buffer.fmt("%s *_packet_%u = (%s *) (uintptr_t) ",
-               packet_type, id, packet_type);
-    jitc_amd_var(ptr);
-    buffer.put(" + (uintptr_t) ");
-    jitc_amd_var(index);
-    buffer.put(";\n");
+    fmt("$s *_packet_$u = ($s *) (uintptr_t) ",
+        packet_type, id, packet_type);
+    fmt("$v", ptr);
+    put(" + (uintptr_t) ");
+    fmt("$v", index);
+    put(";\n");
 
     for (uint32_t i = 0; i < count; ++i) {
         Variable *value = jitc_var(values[i]);
         if (vt == VarType::Bool) {
-            buffer.fmt("_packet_%u[%u] = (uint8_t) (", id, i);
-            jitc_amd_var(value);
-            buffer.put(" ? 1u : 0u);\n");
+            fmt("_packet_$u[$u] = (uint8_t) (", id, i);
+            fmt("$v", value);
+            put(" ? 1u : 0u);\n");
         } else {
-            buffer.fmt("_packet_%u[%u] = ", id, i);
-            jitc_amd_var(value);
-            buffer.put(";\n");
+            fmt("_packet_$u[$u] = ", id, i);
+            fmt("$v", value);
+            put(";\n");
         }
     }
 
-    buffer.put("}\n");
+    put("}\n");
 }
 
 static void jitc_amd_render_scatter(Variable *v) {
@@ -501,58 +425,58 @@ static void jitc_amd_render_scatter(Variable *v) {
     bool is_unmasked = mask->is_literal() && mask->literal == 1;
 
     if (!is_unmasked) {
-        buffer.put("if (");
-        jitc_amd_var(mask);
-        buffer.put(") ");
+        put("if (");
+        fmt("$v", mask);
+        put(") ");
     }
 
     if (op == ReduceOp::Identity) {
-        buffer.fmt("((%s *) (uintptr_t) ", jitc_amd_type(value));
-        jitc_amd_var(ptr);
-        buffer.put(")[");
-        jitc_amd_var(index);
-        buffer.put("] = ");
-        jitc_amd_var(value);
-        buffer.put(";\n");
+        fmt("(($t *) (uintptr_t) ", value);
+        fmt("$v", ptr);
+        put(")[");
+        fmt("$v", index);
+        put("] = ");
+        fmt("$v", value);
+        put(";\n");
         return;
     }
 
     if (vt == VarType::Float16) {
         uint32_t id = v->reg_index;
         if (op == ReduceOp::Add) {
-            buffer.put("atomicAdd((__half *) (uintptr_t) ");
-            jitc_amd_var(ptr);
-            buffer.put(" + ");
-            jitc_amd_var(index);
-            buffer.put(", ");
-            jitc_amd_var(value);
-            buffer.put(");\n");
+            put("atomicAdd((__half *) (uintptr_t) ");
+            fmt("$v", ptr);
+            put(" + ");
+            fmt("$v", index);
+            put(", ");
+            fmt("$v", value);
+            put(");\n");
             return;
         } else if (op == ReduceOp::Min || op == ReduceOp::Max) {
             const char *fn = op == ReduceOp::Min ? "fminf" : "fmaxf";
-            buffer.fmt("{\n"
-                       "unsigned short *_addr_%u = "
-                       "(unsigned short *) ((__half *) (uintptr_t) ",
-                       id);
-            jitc_amd_var(ptr);
-            buffer.put(" + ");
-            jitc_amd_var(index);
-            buffer.fmt(");\n"
-                       "unsigned short _old_%u = *_addr_%u;\n"
-                       "while (true) {\n"
-                       "    __half _old_h_%u = __ushort_as_half(_old_%u);\n"
-                       "    __half _new_h_%u = (__half) %s((float) _old_h_%u, (float) ",
-                       id, id, id, id, id, fn, id);
-            jitc_amd_var(value);
-            buffer.fmt(");\n"
-                       "    unsigned short _new_%u = __half_as_ushort(_new_h_%u);\n"
-                       "    unsigned short _prev_%u = atomicCAS(_addr_%u, _old_%u, _new_%u);\n"
-                       "    if (_prev_%u == _old_%u)\n"
-                       "        break;\n"
-                       "    _old_%u = _prev_%u;\n"
-                       "}\n"
-                       "}\n",
-                       id, id, id, id, id, id, id, id, id, id);
+            fmt("{\n"
+                "unsigned short *_addr_$u = "
+                "(unsigned short *) ((__half *) (uintptr_t) ",
+                id);
+            fmt("$v", ptr);
+            put(" + ");
+            fmt("$v", index);
+            fmt(");\n"
+                "unsigned short _old_$u = *_addr_$u;\n"
+                "while (true) {\n"
+                "    __half _old_h_$u = __ushort_as_half(_old_$u);\n"
+                "    __half _new_h_$u = (__half) $s((float) _old_h_$u, (float) ",
+                id, id, id, id, id, fn, id);
+            fmt("$v", value);
+            fmt(");\n"
+                "    unsigned short _new_$u = __half_as_ushort(_new_h_$u);\n"
+                "    unsigned short _prev_$u = atomicCAS(_addr_$u, _old_$u, _new_$u);\n"
+                "    if (_prev_$u == _old_$u)\n"
+                "        break;\n"
+                "    _old_$u = _prev_$u;\n"
+                "}\n"
+                "}\n",
+                id, id, id, id, id, id, id, id, id, id);
             return;
         }
     }
@@ -619,13 +543,13 @@ static void jitc_amd_render_scatter(Variable *v) {
                        red_name[(uint32_t) op]);
     }
 
-    buffer.fmt("%s((%s *) (uintptr_t) ", atomic_fn, atomic_type);
-    jitc_amd_var(ptr);
-    buffer.put(" + ");
-    jitc_amd_var(index);
-    buffer.fmt(", (%s) ", atomic_type);
-    jitc_amd_var(value);
-    buffer.put(");\n");
+    fmt("$s(($s *) (uintptr_t) ", atomic_fn, atomic_type);
+    fmt("$v", ptr);
+    put(" + ");
+    fmt("$v", index);
+    fmt(", ($s) ", atomic_type);
+    fmt("$v", value);
+    put(");\n");
 }
 
 static void jitc_amd_render_scatter_inc(Variable *v) {
@@ -635,21 +559,21 @@ static void jitc_amd_render_scatter_inc(Variable *v) {
 
     bool is_unmasked = mask->is_literal() && mask->literal == 1;
 
-    jitc_amd_emit_decl(v);
-    buffer.put("0u;\n");
+    fmt("$t $v = ", v, v);
+    put("0u;\n");
 
     if (!is_unmasked) {
-        buffer.put("if (");
-        jitc_amd_var(mask);
-        buffer.put(") ");
+        put("if (");
+        fmt("$v", mask);
+        put(") ");
     }
 
-    jitc_amd_var(v);
-    buffer.put(" = atomicAdd((uint32_t *) (uintptr_t) ");
-    jitc_amd_var(ptr);
-    buffer.put(" + ");
-    jitc_amd_var(index);
-    buffer.put(", 1u);\n");
+    fmt("$v", v);
+    put(" = atomicAdd((uint32_t *) (uintptr_t) ");
+    fmt("$v", ptr);
+    put(" + ");
+    fmt("$v", index);
+    put(", 1u);\n");
 
     v->consumed = 1;
 }
@@ -680,28 +604,28 @@ static const char *jitc_amd_atomic_value_expr(Variable *v) {
 static void jitc_amd_put_atomic_value(Variable *v) {
     const char *expr = jitc_amd_atomic_value_expr(v);
     if (expr) {
-        buffer.fmt("%s(", expr);
-        jitc_amd_var(v);
-        buffer.put(")");
+        fmt("$s(", expr);
+        fmt("$v", v);
+        put(")");
     } else {
-        buffer.fmt("(%s) ", jitc_amd_atomic_uint_type((VarType) v->type));
-        jitc_amd_var(v);
+        fmt("($s) ", jitc_amd_atomic_uint_type((VarType) v->type));
+        fmt("$v", v);
     }
 }
 
 static void jitc_amd_put_atomic_result_cast(VarType vt, const char *var) {
     switch (vt) {
         case VarType::Float16:
-            buffer.fmt("__ushort_as_half((unsigned short) %s)", var);
+            fmt("__ushort_as_half((unsigned short) $s)", var);
             break;
         case VarType::Float32:
-            buffer.fmt("drjit_bitcast<float>((uint32_t) %s)", var);
+            fmt("drjit_bitcast<float>((uint32_t) $s)", var);
             break;
         case VarType::Float64:
-            buffer.fmt("drjit_bitcast<double>((uint64_t) %s)", var);
+            fmt("drjit_bitcast<double>((uint64_t) $s)", var);
             break;
         default:
-            buffer.fmt("(%s) %s", jitc_amd_type(vt), var);
+            fmt("($s) $s", jitc_amd_type(vt), var);
             break;
     }
 }
@@ -715,34 +639,34 @@ static void jitc_amd_render_scatter_exch(Variable *v) {
     bool is_unmasked = mask->is_literal() && mask->literal == 1;
     uint32_t id = v->reg_index;
 
-    jitc_amd_emit_decl(v);
-    buffer.fmt("%s", jitc_amd_zero(vt));
-    buffer.put(";\n");
+    fmt("$t $v = ", v, v);
+    fmt("$s", jitc_amd_zero(vt));
+    put(";\n");
 
     if (!is_unmasked) {
-        buffer.put("if (");
-        jitc_amd_var(mask);
-        buffer.put(") {\n");
+        put("if (");
+        fmt("$v", mask);
+        put(") {\n");
     } else {
-        buffer.put("{\n");
+        put("{\n");
     }
 
     const char *atomic_type = jitc_amd_atomic_uint_type(vt);
-    buffer.fmt("%s *_addr_%u = (%s *) ((%s *) (uintptr_t) ",
-               atomic_type, id, atomic_type, jitc_amd_type(value));
-    jitc_amd_var(ptr);
-    buffer.put(" + ");
-    jitc_amd_var(index);
-    buffer.fmt(");\n%s _old_%u = atomicExch(_addr_%u, ",
-               atomic_type, id, id);
+    fmt("$s *_addr_$u = ($s *) (($t *) (uintptr_t) ",
+        atomic_type, id, atomic_type, value);
+    fmt("$v", ptr);
+    put(" + ");
+    fmt("$v", index);
+    fmt(");\n$s _old_$u = atomicExch(_addr_$u, ",
+        atomic_type, id, id);
     jitc_amd_put_atomic_value(value);
-    buffer.put(");\n");
-    jitc_amd_var(v);
-    buffer.put(" = ");
+    put(");\n");
+    fmt("$v", v);
+    put(" = ");
     char tmp[64];
     snprintf(tmp, sizeof(tmp), "_old_%u", id);
     jitc_amd_put_atomic_result_cast(vt, tmp);
-    buffer.put(";\n}\n");
+    put(";\n}\n");
 
     v->consumed = 1;
 }
@@ -759,36 +683,36 @@ static void jitc_amd_render_scatter_cas(Variable *v) {
     bool is_unmasked = mask->is_literal() && mask->literal == 1;
     uint32_t id = v->reg_index;
 
-    buffer.fmt("%s r%u_out_0 = %s;\n"
-               "bool r%u_out_1 = false;\n",
-               jitc_amd_type(value), id, jitc_amd_zero(vt), id);
+    fmt("$t r$u_out_0 = $s;\n"
+        "bool r$u_out_1 = false;\n",
+        value, id, jitc_amd_zero(vt), id);
 
     if (!is_unmasked) {
-        buffer.put("if (");
-        jitc_amd_var(mask);
-        buffer.put(") {\n");
+        put("if (");
+        fmt("$v", mask);
+        put(") {\n");
     } else {
-        buffer.put("{\n");
+        put("{\n");
     }
 
     const char *atomic_type = jitc_amd_atomic_uint_type(vt);
-    buffer.fmt("%s *_addr_%u = (%s *) ((%s *) (uintptr_t) ",
-               atomic_type, id, atomic_type, jitc_amd_type(value));
-    jitc_amd_var(ptr);
-    buffer.put(" + ");
-    jitc_amd_var(index);
-    buffer.fmt(");\n%s _expected_%u = ", atomic_type, id);
+    fmt("$s *_addr_$u = ($s *) (($t *) (uintptr_t) ",
+        atomic_type, id, atomic_type, value);
+    fmt("$v", ptr);
+    put(" + ");
+    fmt("$v", index);
+    fmt(");\n$s _expected_$u = ", atomic_type, id);
     jitc_amd_put_atomic_value(compare);
-    buffer.fmt(";\n%s _old_%u = atomicCAS(_addr_%u, _expected_%u, ",
-               atomic_type, id, id, id);
+    fmt(";\n$s _old_$u = atomicCAS(_addr_$u, _expected_$u, ",
+        atomic_type, id, id, id);
     jitc_amd_put_atomic_value(value);
-    buffer.put(");\n");
-    buffer.fmt("r%u_out_0 = ", id);
+    put(");\n");
+    fmt("r$u_out_0 = ", id);
     char tmp[64];
     snprintf(tmp, sizeof(tmp), "_old_%u", id);
     jitc_amd_put_atomic_result_cast(vt, tmp);
-    buffer.fmt(";\nr%u_out_1 = _old_%u == _expected_%u;\n}\n",
-               id, id, id);
+    fmt(";\nr$u_out_1 = _old_$u == _expected_$u;\n}\n",
+        id, id, id);
 
     v->consumed = 1;
 }
@@ -802,25 +726,25 @@ static void jitc_amd_render_trace(Variable *v) {
     uint32_t id = v->reg_index;
 
     if (td->shadow) {
-        buffer.fmt("bool r%u_out_0 = false;\n", id);
+        fmt("bool r$u_out_0 = false;\n", id);
     } else {
-        buffer.fmt("bool r%u_out_0 = false;\n"
-                   "float r%u_out_1 = drjit_bits_to_float(0x7f800000u);\n"
-                   "float r%u_out_2 = 0.0f;\n"
-                   "float r%u_out_3 = 0.0f;\n"
-                   "uint32_t r%u_out_4 = 0u;\n"
-                   "uint32_t r%u_out_5 = 0u;\n"
-                   "uint32_t r%u_out_6 = 0u;\n"
-                   "uint32_t r%u_out_7 = 0u;\n",
-                   id, id, id, id, id, id, id, id);
+        fmt("bool r$u_out_0 = false;\n"
+            "float r$u_out_1 = drjit_bits_to_float(0x7f800000u);\n"
+            "float r$u_out_2 = 0.0f;\n"
+            "float r$u_out_3 = 0.0f;\n"
+            "uint32_t r$u_out_4 = 0u;\n"
+            "uint32_t r$u_out_5 = 0u;\n"
+            "uint32_t r$u_out_6 = 0u;\n"
+            "uint32_t r$u_out_7 = 0u;\n",
+            id, id, id, id, id, id, id, id);
     }
 
     if (!is_unmasked) {
-        buffer.put("if (");
-        jitc_amd_var(valid);
-        buffer.put(") {\n");
+        put("if (");
+        fmt("$v", valid);
+        put(") {\n");
     } else {
-        buffer.put("{\n");
+        put("{\n");
     }
 
     Variable *ox   = jitc_var(td->indices[0]);
@@ -832,73 +756,73 @@ static void jitc_amd_render_trace(Variable *v) {
     Variable *tmin = jitc_var(td->indices[6]);
     Variable *tmax = jitc_var(td->indices[7]);
 
-    buffer.fmt("hiprtRay _ray_%u;\n"
-               "_ray_%u.origin = hiprtFloat3{", id, id);
-    jitc_amd_var(ox);
-    buffer.put(", ");
-    jitc_amd_var(oy);
-    buffer.put(", ");
-    jitc_amd_var(oz);
-    buffer.put("};\n");
-    buffer.fmt("_ray_%u.direction = hiprtFloat3{", id);
-    jitc_amd_var(dx);
-    buffer.put(", ");
-    jitc_amd_var(dy);
-    buffer.put(", ");
-    jitc_amd_var(dz);
-    buffer.put("};\n");
-    buffer.fmt("_ray_%u.minT = ", id);
-    jitc_amd_var(tmin);
-    buffer.put(";\n");
-    buffer.fmt("_ray_%u.maxT = ", id);
-    jitc_amd_var(tmax);
-    buffer.put(";\n");
+    fmt("hiprtRay _ray_$u;\n"
+        "_ray_$u.origin = hiprtFloat3{", id, id);
+    fmt("$v", ox);
+    put(", ");
+    fmt("$v", oy);
+    put(", ");
+    fmt("$v", oz);
+    put("};\n");
+    fmt("_ray_$u.direction = hiprtFloat3{", id);
+    fmt("$v", dx);
+    put(", ");
+    fmt("$v", dy);
+    put(", ");
+    fmt("$v", dz);
+    put("};\n");
+    fmt("_ray_$u.minT = ", id);
+    fmt("$v", tmin);
+    put(";\n");
+    fmt("_ray_$u.maxT = ", id);
+    fmt("$v", tmax);
+    put(";\n");
 
-    buffer.fmt("hiprtScene _scene_%u = (hiprtScene) (uintptr_t) ", id);
-    jitc_amd_var(scene_h);
-    buffer.put(";\n");
+    fmt("hiprtScene _scene_$u = (hiprtScene) (uintptr_t) ", id);
+    fmt("$v", scene_h);
+    put(";\n");
     if (func_h) {
-        buffer.fmt("hiprtFuncTable _func_table_%u = (hiprtFuncTable) "
-                   "(uintptr_t) ", id);
-        jitc_amd_var(func_h);
-        buffer.put(";\n");
+        fmt("hiprtFuncTable _func_table_$u = (hiprtFuncTable) "
+            "(uintptr_t) ", id);
+        fmt("$v", func_h);
+        put(";\n");
     }
     std::string func_table_arg =
         func_h ? ("_func_table_" + std::to_string(id)) : "nullptr";
 
     if (td->shadow) {
-        buffer.fmt("hiprtSceneTraversalAnyHit _tr_%u(_scene_%u, _ray_%u, "
-                   "hiprtFullRayMask, hiprtTraversalHintShadowRays, nullptr, "
-                   "%s);\n"
-                   "hiprtHit _hit_%u = _tr_%u.getNextHit();\n"
-                   "if (_hit_%u.hasHit())\n"
-                   "    r%u_out_0 = true;\n",
-                   id, id, id,
-                   func_table_arg.c_str(),
-                   id, id, id, id);
+        fmt("hiprtSceneTraversalAnyHit _tr_$u(_scene_$u, _ray_$u, "
+            "hiprtFullRayMask, hiprtTraversalHintShadowRays, nullptr, "
+            "$s);\n"
+            "hiprtHit _hit_$u = _tr_$u.getNextHit();\n"
+            "if (_hit_$u.hasHit())\n"
+            "    r$u_out_0 = true;\n",
+            id, id, id,
+            func_table_arg.c_str(),
+            id, id, id, id);
     } else {
-        buffer.fmt("hiprtSceneTraversalClosest _tr_%u(_scene_%u, _ray_%u, "
-                   "hiprtFullRayMask, hiprtTraversalHintDefault, nullptr, "
-                   "%s);\n"
-                   "hiprtHit _hit_%u = _tr_%u.getNextHit();\n"
-                   "if (_hit_%u.hasHit()) {\n"
-                   "    r%u_out_0 = true;\n"
-                   "    r%u_out_1 = _hit_%u.t;\n"
-                   "    r%u_out_2 = _hit_%u.uv.x;\n"
-                   "    r%u_out_3 = _hit_%u.uv.y;\n"
-                   "    r%u_out_4 = _hit_%u.instanceID;\n"
-                   "    r%u_out_5 = _hit_%u.primID;\n"
-                   "    r%u_out_6 = 0u;\n"
-                   "    r%u_out_7 = _hit_%u.instanceID;\n"
-                   "}\n",
-                   id, id, id,
-                   func_table_arg.c_str(),
-                   id, id, id,
-                   id, id, id, id, id, id, id, id,
-                   id, id, id, id, id, id, id, id, id);
+        fmt("hiprtSceneTraversalClosest _tr_$u(_scene_$u, _ray_$u, "
+            "hiprtFullRayMask, hiprtTraversalHintDefault, nullptr, "
+            "$s);\n"
+            "hiprtHit _hit_$u = _tr_$u.getNextHit();\n"
+            "if (_hit_$u.hasHit()) {\n"
+            "    r$u_out_0 = true;\n"
+            "    r$u_out_1 = _hit_$u.t;\n"
+            "    r$u_out_2 = _hit_$u.uv.x;\n"
+            "    r$u_out_3 = _hit_$u.uv.y;\n"
+            "    r$u_out_4 = _hit_$u.instanceID;\n"
+            "    r$u_out_5 = _hit_$u.primID;\n"
+            "    r$u_out_6 = 0u;\n"
+            "    r$u_out_7 = _hit_$u.instanceID;\n"
+            "}\n",
+            id, id, id,
+            func_table_arg.c_str(),
+            id, id, id,
+            id, id, id, id, id, id, id, id,
+            id, id, id, id, id, id);
     }
 
-    buffer.put("}\n");
+    put("}\n");
 }
 
 static void jitc_amd_render(Variable *v) {
@@ -912,20 +836,19 @@ static void jitc_amd_render(Variable *v) {
             break;
 
         case VarKind::Undefined:
-            jitc_amd_emit_decl(v);
-            buffer.fmt("(%s) (%s);\n", jitc_amd_type(v),
-                       jitc_amd_zero((VarType) v->type));
+            fmt("$t $v = ", v, v);
+            fmt("($t) ($s);\n", v, jitc_amd_zero((VarType) v->type));
             break;
 
         case VarKind::Literal:
-            jitc_amd_emit_decl(v);
-            jitc_amd_literal(v);
-            buffer.put(";\n");
+            fmt("$t $v = ", v, v);
+            fmt("$l", v);
+            put(";\n");
             break;
 
         case VarKind::Counter:
-            jitc_amd_emit_decl(v);
-            buffer.fmt("(%s) r0;\n", jitc_amd_type(v));
+            fmt("$t $v = ", v, v);
+            fmt("($t) r0;\n", v);
             break;
 
         case VarKind::Add: jitc_amd_render_binary(v, "+"); break;
@@ -948,12 +871,12 @@ static void jitc_amd_render(Variable *v) {
         case VarKind::MulWide: {
             Variable *a0 = jitc_var(v->dep[0]),
                      *a1 = jitc_var(v->dep[1]);
-            jitc_amd_emit_decl(v);
-            buffer.fmt("(%s) ", jitc_amd_type(v));
-            jitc_amd_var(a0);
-            buffer.fmt(" * (%s) ", jitc_amd_type(v));
-            jitc_amd_var(a1);
-            buffer.put(";\n");
+            fmt("$t $v = ", v, v);
+            fmt("($t) ", v);
+            fmt("$v", a0);
+            fmt(" * ($t) ", v);
+            fmt("$v", a1);
+            put(";\n");
             break;
         }
 
@@ -968,13 +891,13 @@ static void jitc_amd_render(Variable *v) {
                 Variable *a0 = jitc_var(v->dep[0]),
                          *a1 = jitc_var(v->dep[1]),
                          *a2 = jitc_var(v->dep[2]);
-                jitc_amd_emit_decl(v);
-                jitc_amd_var(a0);
-                buffer.put(" * ");
-                jitc_amd_var(a1);
-                buffer.put(" + ");
-                jitc_amd_var(a2);
-                buffer.put(";\n");
+                fmt("$t $v = ", v, v);
+                fmt("$v", a0);
+                put(" * ");
+                fmt("$v", a1);
+                put(" + ");
+                fmt("$v", a2);
+                put(";\n");
             }
             break;
 
@@ -990,13 +913,13 @@ static void jitc_amd_render(Variable *v) {
             Variable *cond = jitc_var(v->dep[0]);
             Variable *a    = jitc_var(v->dep[1]);
             Variable *b    = jitc_var(v->dep[2]);
-            jitc_amd_emit_decl(v);
-            jitc_amd_var(cond);
-            buffer.put(" ? ");
-            jitc_amd_var(a);
-            buffer.put(" : ");
-            jitc_amd_var(b);
-            buffer.put(";\n");
+            fmt("$t $v = ", v, v);
+            fmt("$v", cond);
+            put(" ? ");
+            fmt("$v", a);
+            put(" : ");
+            fmt("$v", b);
+            put(";\n");
             break;
         }
 
@@ -1004,12 +927,12 @@ static void jitc_amd_render(Variable *v) {
             Variable *a0 = jitc_var(v->dep[0]),
                      *a1 = jitc_var(v->dep[1]);
             if (a0->type != a1->type) {
-                jitc_amd_emit_decl(v);
-                jitc_amd_var(a1);
-                buffer.put(" ? ");
-                jitc_amd_var(a0);
-                buffer.fmt(" : (%s) (%s);\n", jitc_amd_type(v),
-                           jitc_amd_zero((VarType) v->type));
+                fmt("$t $v = ", v, v);
+                fmt("$v", a1);
+                put(" ? ");
+                fmt("$v", a0);
+                fmt(" : ($t) ($s);\n", v,
+                    jitc_amd_zero((VarType) v->type));
             } else if (jitc_is_float(v)) {
                 jitc_amd_render_bitwise_float_binary(v, "&");
             } else {
@@ -1022,20 +945,20 @@ static void jitc_amd_render(Variable *v) {
             Variable *a0 = jitc_var(v->dep[0]),
                      *a1 = jitc_var(v->dep[1]);
             if (a0->type != a1->type) {
-                jitc_amd_emit_decl(v);
-                buffer.put("drjit_bitcast<");
-                buffer.put(jitc_amd_type(v), strlen(jitc_amd_type(v)));
-                buffer.put(">(");
-                jitc_amd_var(a1);
-                buffer.put(" ? ~drjit_bitcast<");
-                buffer.fmt("%s", jitc_amd_binary_type(type_size[v->type]));
-                buffer.put(">(");
-                jitc_amd_var(a0);
-                buffer.put(") : drjit_bitcast<");
-                buffer.fmt("%s", jitc_amd_binary_type(type_size[v->type]));
-                buffer.put(">(");
-                jitc_amd_var(a0);
-                buffer.put("));\n");
+                fmt("$t $v = ", v, v);
+                put("drjit_bitcast<");
+                put(jitc_amd_type(v), strlen(jitc_amd_type(v)));
+                put(">(");
+                fmt("$v", a1);
+                put(" ? ~drjit_bitcast<");
+                fmt("$s", jitc_amd_binary_type(type_size[v->type]));
+                put(">(");
+                fmt("$v", a0);
+                put(") : drjit_bitcast<");
+                fmt("$s", jitc_amd_binary_type(type_size[v->type]));
+                put(">(");
+                fmt("$v", a0);
+                put("));\n");
             } else if (jitc_is_float(v)) {
                 jitc_amd_render_bitwise_float_binary(v, "|");
             } else {
@@ -1055,32 +978,32 @@ static void jitc_amd_render(Variable *v) {
         case VarKind::Not: {
             Variable *a = jitc_var(v->dep[0]);
             if ((VarType) v->type == VarType::Bool) {
-                jitc_amd_emit_decl(v);
-                buffer.put("!");
-                jitc_amd_var(a);
-                buffer.put(";\n");
+                fmt("$t $v = ", v, v);
+                put("!");
+                fmt("$v", a);
+                put(";\n");
             } else if (jitc_is_float(v)) {
                 jitc_amd_render_bitwise_float_unary(v, "~");
             } else {
-                jitc_amd_emit_decl(v);
-                buffer.put("~");
-                jitc_amd_var(a);
-                buffer.put(";\n");
+                fmt("$t $v = ", v, v);
+                put("~");
+                fmt("$v", a);
+                put(";\n");
             }
             break;
         }
 
         case VarKind::Abs: {
             Variable *a = jitc_var(v->dep[0]);
-            jitc_amd_emit_decl(v);
+            fmt("$t $v = ", v, v);
             if (jitc_is_uint(v) || (VarType) v->type == VarType::Bool) {
-                jitc_amd_var(a);
+                fmt("$v", a);
             } else {
-                buffer.put("drjit_abs(");
-                jitc_amd_var(a);
-                buffer.put(")");
+                put("drjit_abs(");
+                fmt("$v", a);
+                put(")");
             }
-            buffer.put(";\n");
+            put(";\n");
             break;
         }
 
@@ -1100,10 +1023,10 @@ static void jitc_amd_render(Variable *v) {
 
         case VarKind::Rcp:
         case VarKind::RcpApprox:
-            jitc_amd_emit_decl(v);
-            buffer.fmt("(%s) 1 / ", jitc_amd_type(v));
-            jitc_amd_var(jitc_var(v->dep[0]));
-            buffer.put(";\n");
+            fmt("$t $v = ", v, v);
+            fmt("($t) 1 / ", v);
+            fmt("$v", jitc_var(v->dep[0]));
+            put(";\n");
             break;
 
         case VarKind::RSqrtApprox:
@@ -1122,45 +1045,44 @@ static void jitc_amd_render(Variable *v) {
                 v->kind == (uint32_t) VarKind::Ctz  ? (is_64 ? "__ffsll"  : "__ffs")  :
                                                        (is_64 ? "__brevll" : "__brev");
             const char *cast = is_64 ? "unsigned long long" : "unsigned int";
-            jitc_amd_emit_decl(v);
-            buffer.fmt("(%s) %s((%s) ", jitc_amd_type(v), fn, cast);
-            jitc_amd_var(a0);
-            buffer.put(");\n");
+            fmt("$t $v = ", v, v);
+            fmt("($t) $s(($s) ", v, fn, cast);
+            fmt("$v", a0);
+            put(");\n");
 
             if (v->kind == (uint32_t) VarKind::Ctz)
-                buffer.fmt("r%u = r%u ? r%u - 1 : %u;\n",
-                           v->reg_index, v->reg_index, v->reg_index,
-                           is_64 ? 64u : 32u);
+                fmt("$v = $v ? $v - 1 : $u;\n",
+                    v, v, v, is_64 ? 64u : 32u);
             break;
         }
 
         case VarKind::Cast: {
             Variable *a = jitc_var(v->dep[0]);
-            jitc_amd_emit_decl(v);
-            buffer.fmt("(%s) ", jitc_amd_type(v));
-            jitc_amd_var(a);
-            buffer.put(";\n");
+            fmt("$t $v = ", v, v);
+            fmt("($t) ", v);
+            fmt("$v", a);
+            put(";\n");
             break;
         }
 
         case VarKind::Bitcast: {
             Variable *a = jitc_var(v->dep[0]);
-            jitc_amd_emit_decl(v);
+            fmt("$t $v = ", v, v);
             if (v->type == a->type) {
-                jitc_amd_var(a);
+                fmt("$v", a);
             } else if (type_size[v->type] == type_size[a->type]) {
-                buffer.fmt("drjit_bitcast<%s>(", jitc_amd_type(v));
-                jitc_amd_var(a);
-                buffer.put(")");
+                fmt("drjit_bitcast<$t>(", v);
+                fmt("$v", a);
+                put(")");
             } else {
-                buffer.fmt("drjit_bitcast<%s>((%s) ",
-                           jitc_amd_type(v),
-                           type_size[v->type] == 8 ? "uint64_t" :
-                           type_size[v->type] == 4 ? "uint32_t" : "uint16_t");
-                jitc_amd_var(a);
-                buffer.put(")");
+                fmt("drjit_bitcast<$t>(($s) ",
+                    v,
+                    type_size[v->type] == 8 ? "uint64_t" :
+                    type_size[v->type] == 4 ? "uint32_t" : "uint16_t");
+                fmt("$v", a);
+                put(")");
             }
-            buffer.put(";\n");
+            put(";\n");
             break;
         }
 
@@ -1168,20 +1090,20 @@ static void jitc_amd_render(Variable *v) {
             Variable *index = jitc_var(v->dep[0]);
             Variable *mask  = jitc_var(v->dep[1]);
             Variable *buf   = jitc_var(v->dep[2]);
-            jitc_amd_emit_decl(v);
-            jitc_amd_var(mask);
-            buffer.put(" && (");
-            jitc_amd_var(index);
-            buffer.fmt(" < (uint32_t) %u);\n", (uint32_t) v->literal);
-            buffer.put("if (");
-            jitc_amd_var(mask);
-            buffer.put(" && !");
-            jitc_amd_var(v);
-            buffer.put(") *((uint32_t *) (uintptr_t) ");
-            jitc_amd_var(buf);
-            buffer.put(") = ");
-            jitc_amd_var(index);
-            buffer.put(";\n");
+            fmt("$t $v = ", v, v);
+            fmt("$v", mask);
+            put(" && (");
+            fmt("$v", index);
+            fmt(" < (uint32_t) $u);\n", (uint32_t) v->literal);
+            put("if (");
+            fmt("$v", mask);
+            put(" && !");
+            fmt("$v", v);
+            put(") *((uint32_t *) (uintptr_t) ");
+            fmt("$v", buf);
+            put(") = ");
+            fmt("$v", index);
+            put(";\n");
             break;
         }
 
@@ -1248,7 +1170,7 @@ static void jitc_amd_render(Variable *v) {
             break;
 
         case VarKind::CallSelf:
-            buffer.fmt("uint32_t r%u = self;\n", v->reg_index);
+            fmt("uint32_t $v = self;\n", v);
             break;
 
         case VarKind::CallInput:
@@ -1256,9 +1178,8 @@ static void jitc_amd_render(Variable *v) {
 
         case VarKind::Extract: {
             Variable *src = jitc_var(v->dep[0]);
-            jitc_amd_emit_decl(v);
-            buffer.fmt("r%u_out_%u;\n", src->reg_index,
-                       (uint32_t) v->literal);
+            fmt("$t $v = $v_out_$u;\n",
+                v, v, src, (uint32_t) v->literal);
             break;
         }
 
@@ -1304,24 +1225,23 @@ static void jitc_amd_render(Variable *v) {
                     inner_in->is_array())
                     continue;
 
-                buffer.fmt("%s r%u = ", jitc_amd_type(inner_in),
-                           inner_in->reg_index);
+                fmt("$t $v = ", inner_in, inner_in);
                 if (outer_in->reg_index)
-                    buffer.fmt("r%u", outer_in->reg_index);
+                    fmt("$v", outer_in);
                 else
-                    buffer.fmt("(%s) (%s)", jitc_amd_type(inner_in),
-                               jitc_amd_zero((VarType) inner_in->type));
-                buffer.put(";\n");
+                    fmt("($t) ($s)", inner_in,
+                        jitc_amd_zero((VarType) inner_in->type));
+                put(";\n");
             }
-            buffer.put("while (true) {\n");
+            put("while (true) {\n");
             break;
         }
 
         case VarKind::LoopCond: {
             Variable *cond = jitc_var(v->dep[1]);
-            buffer.put("if (!");
-            jitc_amd_var(cond);
-            buffer.put(") break;\n");
+            put("if (!");
+            fmt("$v", cond);
+            put(") break;\n");
             break;
         }
 
@@ -1351,8 +1271,7 @@ static void jitc_amd_render(Variable *v) {
                 if (in == out || !in->reg_index || !out->reg_index ||
                     in->is_array() || out->scratch != 1)
                     continue;
-                buffer.fmt("%s r%u_tmp = r%u;\n", jitc_amd_type(out),
-                           out->reg_index, out->reg_index);
+                fmt("$t $v_tmp = $v;\n", out, out, out);
                 out->scratch = 2;
             }
 
@@ -1363,11 +1282,9 @@ static void jitc_amd_render(Variable *v) {
                     in->is_array())
                     continue;
                 if (out->scratch == 2)
-                    buffer.fmt("r%u = r%u_tmp;\n", in->reg_index,
-                               out->reg_index);
+                    fmt("$v = $v_tmp;\n", in, out);
                 else
-                    buffer.fmt("r%u = r%u;\n", in->reg_index,
-                               out->reg_index);
+                    fmt("$v = $v;\n", in, out);
             }
 
             for (uint32_t i = 0; i < size; ++i) {
@@ -1375,7 +1292,7 @@ static void jitc_amd_render(Variable *v) {
                 jitc_var(ld->inner_out[i])->scratch = 0;
             }
 
-            buffer.put("}\n");
+            put("}\n");
             break;
         }
 
@@ -1394,8 +1311,7 @@ static void jitc_amd_render(Variable *v) {
                 if (outer_out == v) {
                     Variable *inner_in = jitc_var(ld->inner_in[i]);
                     if (v->reg_index && inner_in->reg_index)
-                        buffer.fmt("%s r%u = r%u;\n", jitc_amd_type(v),
-                                   v->reg_index, inner_in->reg_index);
+                        fmt("$t $v = $v;\n", v, v, inner_in);
                     break;
                 }
             }
@@ -1408,10 +1324,9 @@ static void jitc_amd_render(Variable *v) {
             for (size_t i = 0; i < cd->indices_out.size(); ++i) {
                 Variable *vo = jitc_var(cd->indices_out[i]);
                 if (vo && vo->reg_index)
-                    buffer.fmt("%s r%u;\n", jitc_amd_type(vo),
-                               vo->reg_index);
+                    fmt("$t $v;\n", vo, vo);
             }
-            buffer.fmt("if (r%u) {\n", cond->reg_index);
+            fmt("if ($v) {\n", cond);
             break;
         }
 
@@ -1422,10 +1337,9 @@ static void jitc_amd_render(Variable *v) {
                 Variable *vt = jitc_var(cd->indices_t[i]),
                          *vo = jitc_var(cd->indices_out[i]);
                 if (vo && vo->reg_index && vt->reg_index)
-                    buffer.fmt("r%u = r%u;\n", vo->reg_index,
-                               vt->reg_index);
+                    fmt("$v = $v;\n", vo, vt);
             }
-            buffer.put("} else {\n");
+            put("} else {\n");
             break;
         }
 
@@ -1436,10 +1350,9 @@ static void jitc_amd_render(Variable *v) {
                 Variable *vf = jitc_var(cd->indices_f[i]),
                          *vo = jitc_var(cd->indices_out[i]);
                 if (vo && vo->reg_index && vf->reg_index)
-                    buffer.fmt("r%u = r%u;\n", vo->reg_index,
-                               vf->reg_index);
+                    fmt("$v = $v;\n", vo, vf);
             }
-            buffer.put("}\n");
+            put("}\n");
             break;
         }
 
@@ -1461,14 +1374,14 @@ static bool jitc_amd_call_has_out(const CallData *call) {
 
 static void jitc_amd_put_ret_type(const CallData *call) {
     if (!jitc_amd_call_has_out(call)) {
-        buffer.put("void");
+        put("void");
         return;
     }
 
-    buffer.put("Ret_");
+    put("Ret_");
     for (uint32_t i = 0; i < call->n_out; ++i)
         if (call->out_offset[i] != (uint32_t) -1)
-            buffer.put(type_mangle[jitc_var(call->inner_out[i])->type]);
+            put(type_mangle[jitc_var(call->inner_out[i])->type]);
 }
 
 static void jitc_amd_emit_ret_struct(const CallData *call) {
@@ -1476,19 +1389,20 @@ static void jitc_amd_emit_ret_struct(const CallData *call) {
         return;
 
     size_t off = buffer.size();
-    buffer.put("struct ");
+    put("struct ");
     jitc_amd_put_ret_type(call);
-    buffer.put(" {\n");
+    put(" {\n");
 
     uint32_t k = 0;
     for (uint32_t i = 0; i < call->n_out; ++i) {
         if (call->out_offset[i] == (uint32_t) -1)
             continue;
         Variable *v = jitc_var(call->inner_out[i]);
-        buffer.fmt("%s r%u;\n", jitc_amd_type(v), k++);
+        uint32_t field = k++;
+        fmt("$t r$u;\n", v, field);
     }
 
-    buffer.put("};\n");
+    put("};\n");
     jitc_register_global(buffer.get() + off);
     buffer.rewind_to(off);
 }
@@ -1496,15 +1410,15 @@ static void jitc_amd_emit_ret_struct(const CallData *call) {
 static void jitc_amd_callable_signature(const CallData *call,
                                         bool with_names) {
     if (with_names)
-        buffer.put("uint32_t index, uint32_t self, const uint8_t *data");
+        put("uint32_t index, uint32_t self, const uint8_t *data");
     else
-        buffer.put("uint32_t, uint32_t, const uint8_t *");
+        put("uint32_t, uint32_t, const uint8_t *");
 
     if (call->use_nested) {
         if (with_names)
-            buffer.put(", uintptr_t base");
+            put(", uintptr_t base");
         else
-            buffer.put(", uintptr_t");
+            put(", uintptr_t");
     }
 
     for (uint32_t i = 0; i < call->n_in; ++i) {
@@ -1513,9 +1427,9 @@ static void jitc_amd_callable_signature(const CallData *call,
 
         Variable *vo = jitc_var(call->outer_in[i]);
         if (with_names)
-            buffer.fmt(", %s a%u", jitc_amd_type(vo), i);
+            fmt(", $t a$u", vo, i);
         else
-            buffer.fmt(", %s", jitc_amd_type(vo));
+            fmt(", $t", vo);
     }
 }
 
@@ -1527,15 +1441,15 @@ void jitc_amd_assemble_func(const CallData *call, uint32_t inst,
 
     jitc_amd_emit_ret_struct(call);
 
-    buffer.put("__device__ inline ");
+    put("__device__ inline ");
     jitc_amd_put_ret_type(call);
     if (call->n_inst == 1)
-        buffer.put(" func_unique_^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^(");
+        put(" func_unique_^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^(");
     else
-        buffer.put(" func_^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^(");
+        put(" func_^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^(");
     jitc_amd_callable_signature(call, /*with_names=*/true);
-    buffer.put(") {\n");
-    buffer.fmt("// Call: %s\n", call->name.c_str());
+    put(") {\n");
+    fmt("// Call: $s\n", call->name.c_str());
 
     jitc_call_bind_slots(call, inst);
 
@@ -1546,28 +1460,25 @@ void jitc_amd_assemble_func(const CallData *call, uint32_t inst,
         VarKind kind = (VarKind) v->kind;
 
         if (kind == VarKind::Counter) {
-            buffer.fmt("%s r%u = (%s) index;\n",
-                       jitc_amd_type(v), v->reg_index, jitc_amd_type(v));
+            fmt("$t $v = ($t) index;\n", v, v, v);
         } else if (kind == VarKind::CallInput) {
             uint32_t in_i = 0;
             for (; in_i < call->n_in; ++in_i)
                 if (call->inner_in[in_i] == sv.index)
                     break;
-            buffer.fmt("%s r%u = a%u;\n",
-                       jitc_amd_type(v), v->reg_index, in_i);
+            fmt("$t $v = a$u;\n", v, v, in_i);
         } else if (kind == VarKind::CallSelf) {
-            buffer.fmt("uint32_t r%u = self;\n", v->reg_index);
+            fmt("uint32_t $v = self;\n", v);
         } else if (v->is_evaluated() ||
                    (vt == VarType::Pointer && kind == VarKind::Literal)) {
             uint32_t offset = jitc_call_slot_rel_offset(call, inst, v, sv.index);
 
             if (vt == VarType::Bool) {
-                buffer.fmt("bool r%u = *((const uint8_t *) (data + %u)) != 0;\n",
-                           v->reg_index, offset);
+                fmt("bool $v = *((const uint8_t *) (data + $u)) != 0;\n",
+                    v, offset);
             } else {
-                buffer.fmt("%s r%u = *((const %s *) (data + %u));\n",
-                           jitc_amd_type(v), v->reg_index,
-                           jitc_amd_type(v), offset);
+                fmt("$t $v = *((const $t *) (data + $u));\n",
+                    v, v, v, offset);
             }
         } else if (v->is_literal()) {
             jitc_amd_render(v);
@@ -1577,22 +1488,23 @@ void jitc_amd_assemble_func(const CallData *call, uint32_t inst,
     }
 
     if (jitc_amd_call_has_out(call)) {
-        buffer.put("    ");
+        put("    ");
         jitc_amd_put_ret_type(call);
-        buffer.put(" ret;\n");
+        put(" ret;\n");
 
         uint32_t k = 0;
         for (uint32_t i = 0; i < call->n_out; ++i) {
             if (call->out_offset[i] == (uint32_t) -1)
                 continue;
             Variable *v = jitc_var(call->inner_out[inst * call->n_out + i]);
-            buffer.fmt("ret.r%u = r%u;\n", k++, v->reg_index);
+            uint32_t field = k++;
+            fmt("ret.r$u = $v;\n", field, v);
         }
 
-        buffer.put("return ret;\n");
+        put("return ret;\n");
     }
 
-    buffer.put("}\n");
+    put("}\n");
 }
 
 void jitc_var_call_getter_assemble_amd(Variable *v, const Variable *index,
@@ -1607,31 +1519,30 @@ void jitc_var_call_getter_assemble_amd(Variable *v, const Variable *index,
         snprintf(base, sizeof(base), "base");
 
     bool is_unmasked = mask->is_literal() && mask->literal == 1;
-    jitc_amd_emit_decl(v);
+    fmt("$t $v = ", v, v);
 
     if (!is_unmasked) {
-        jitc_amd_var(mask);
-        buffer.put(" ? ");
+        fmt("$v", mask);
+        put(" ? ");
     }
 
     if ((VarType) v->type == VarType::Bool) {
-        buffer.fmt("(((const uint8_t *) ((uintptr_t) %s + %u))[",
-                   base, header_offset);
-        jitc_amd_var(index);
-        buffer.put("] != 0)");
+        fmt("(((const uint8_t *) ((uintptr_t) $s + $u))[",
+            base, header_offset);
+        fmt("$v", index);
+        put("] != 0)");
     } else {
-        buffer.fmt("((const %s *) ((uintptr_t) %s + %u))[",
-                   jitc_amd_type(v), base, header_offset);
-        jitc_amd_var(index);
-        buffer.put("]");
+        fmt("((const $t *) ((uintptr_t) $s + $u))[",
+            v, base, header_offset);
+        fmt("$v", index);
+        put("]");
     }
 
     if (!is_unmasked) {
-        buffer.fmt(" : (%s) (%s)", jitc_amd_type(v),
-                   jitc_amd_zero((VarType) v->type));
+        fmt(" : ($t) ($s)", v, jitc_amd_zero((VarType) v->type));
     }
 
-    buffer.put(";\n");
+    put(";\n");
 }
 
 void jitc_var_call_assemble_amd(CallData *call, uint32_t call_reg,
@@ -1641,7 +1552,7 @@ void jitc_var_call_assemble_amd(CallData *call, uint32_t call_reg,
     Variable *mask = jitc_var(jitc_var(call->id)->dep[1]);
     bool is_masked = !mask->is_literal() || mask->literal != 1;
 
-    buffer.fmt("\n// VCall: %s\n", call->name.c_str());
+    fmt("\n// VCall: $s\n", call->name.c_str());
 
     std::vector<std::pair<Variable *, uint32_t>> out_regs;
     out_regs.reserve(call->n_out);
@@ -1656,11 +1567,11 @@ void jitc_var_call_assemble_amd(CallData *call, uint32_t call_reg,
 
     for (auto [v, field] : out_regs) {
         (void) field;
-        buffer.fmt("%s r%u;\n", jitc_amd_type(v), v->reg_index);
+        fmt("$t $v;\n", v, v);
     }
 
     if (is_masked)
-        buffer.fmt("if (r%u) {\n", mask_reg);
+        fmt("if (r$u) {\n", mask_reg);
 
     char base[32];
     if (callable_depth == 0)
@@ -1671,12 +1582,12 @@ void jitc_var_call_assemble_amd(CallData *call, uint32_t call_reg,
     bool has_slots = !call->slots.empty();
 
     if (has_slots) {
-        buffer.fmt("uint64_t _oe_%u = ((const uint64_t *) (uintptr_t) %s)[%u + r%u];\n"
-                   "const uint8_t *_cd_%u = (const uint8_t *) ((uintptr_t) %s + "
-                   "(uint32_t) (_oe_%u >> 32));\n",
-                   call_reg, base,
-                   call->offset_base / (uint32_t) sizeof(uint64_t), self_reg,
-                   call_reg, base, call_reg);
+        fmt("uint64_t _oe_$u = ((const uint64_t *) (uintptr_t) $s)[$u + r$u];\n"
+            "const uint8_t *_cd_$u = (const uint8_t *) ((uintptr_t) $s + "
+            "(uint32_t) (_oe_$u >> 32));\n",
+            call_reg, base,
+            call->offset_base / (uint32_t) sizeof(uint64_t), self_reg,
+            call_reg, base, call_reg);
     }
 
     bool has_out = jitc_amd_call_has_out(call);
@@ -1684,40 +1595,40 @@ void jitc_var_call_assemble_amd(CallData *call, uint32_t call_reg,
     if (has_out) {
         jitc_amd_put_ret_type(call);
         if (call->n_inst == 1)
-            buffer.fmt(" ret_%u = ", call_reg);
+            fmt(" ret_$u = ", call_reg);
         else
-            buffer.fmt(" ret_%u = {};\n", call_reg);
+            fmt(" ret_$u = {};\n", call_reg);
     }
 
     auto put_call = [&]() {
-        buffer.put("(");
+        put("(");
 
         if (callable_depth > 0)
-            buffer.put("index");
+            put("index");
         else
-            buffer.put("r0");
+            put("r0");
 
-        buffer.fmt(", r%u, ", self_reg);
+        fmt(", r$u, ", self_reg);
         if (has_slots)
-            buffer.fmt("_cd_%u", call_reg);
+            fmt("_cd_$u", call_reg);
         else
-            buffer.put("(const uint8_t *) nullptr");
+            put("(const uint8_t *) nullptr");
 
         if (call->use_nested)
-            buffer.fmt(", %s", base);
+            fmt(", $s", base);
 
         for (uint32_t i = 0; i < call->n_in; ++i)
             if (call->in_active[i])
-                buffer.fmt(", r%u", jitc_var(call->outer_in[i])->reg_index);
+                fmt(", $v", jitc_var(call->outer_in[i]));
 
-        buffer.put(")");
+        put(")");
     };
 
     auto put_func = [&](XXH128_hash_t hash, bool unique) {
         if (unique)
-            buffer.put("func_unique_");
+            put("func_unique_");
         else
-            buffer.put("func_");
+            put("func_");
         buffer.put_q64_unchecked(hash.high64);
         buffer.put_q64_unchecked(hash.low64);
         put_call();
@@ -1725,39 +1636,38 @@ void jitc_var_call_assemble_amd(CallData *call, uint32_t call_reg,
 
     if (call->n_inst == 1) {
         put_func(call->inst_hash[0], true);
-        buffer.put(";\n");
+        put(";\n");
     } else {
         for (uint32_t i = 0; i < call->n_inst; ++i) {
             if (i == 0)
-                buffer.fmt("if (r%u == %u) {\n", self_reg, call->inst_id[i]);
+                fmt("if (r$u == $u) {\n", self_reg, call->inst_id[i]);
             else
-                buffer.fmt("else if (r%u == %u) {\n", self_reg, call->inst_id[i]);
+                fmt("else if (r$u == $u) {\n", self_reg, call->inst_id[i]);
 
             if (has_out)
-                buffer.fmt("ret_%u = ", call_reg);
+                fmt("ret_$u = ", call_reg);
 
             put_func(call->inst_hash[i], false);
-            buffer.put(";\n}\n");
+            put(";\n}\n");
         }
     }
 
     for (auto [v, field] : out_regs)
-        buffer.fmt("r%u = ret_%u.r%u;\n", v->reg_index, call_reg, field);
+        fmt("$v = ret_$u.r$u;\n", v, call_reg, field);
 
     if (is_masked) {
         if (!out_regs.empty()) {
-            buffer.put("} else {\n");
+            put("} else {\n");
             for (auto [v, field] : out_regs) {
                 (void) field;
-                buffer.fmt("r%u = (%s) (%s);\n",
-                           v->reg_index, jitc_amd_type(v),
-                           jitc_amd_zero((VarType) v->type));
+                fmt("$v = ($t) ($s);\n",
+                    v, v, jitc_amd_zero((VarType) v->type));
             }
         }
-        buffer.put("}\n");
+        put("}\n");
     }
 
-    buffer.put("\n");
+    put("\n");
 }
 
 void jitc_amd_assemble(ThreadState *ts, ScheduledGroup group,
@@ -1808,42 +1718,42 @@ void jitc_amd_assemble(ThreadState *ts, ScheduledGroup group,
     }
 #endif
 
-    buffer.put(
+    put(
         "#include <stdint.h>\n"
         "#include <hip/hip_runtime.h>\n"
         "#include <hip/hip_fp16.h>\n"
     );
 
     if (uses_hiprt) {
-        buffer.put(
+        put(
             "#include <hiprt/hiprt_device.h>\n"
             "#include <hiprt/hiprt_vec.h>\n"
             "\n");
 #if defined(DRJIT_ENABLE_HIPRT)
         if (hiprt_scene_config) {
-            buffer.fmt("// HIPRT scene properties: geom_types=%u ray_types=%u "
-                       "geom_mask=%u\n",
-                       hiprt_scene_config->num_geom_types,
-                       hiprt_scene_config->num_ray_types,
-                       hiprt_scene_config->geometry_types_mask);
+            fmt("// HIPRT scene properties: geom_types=$u ray_types=$u "
+                "geom_mask=$u\n",
+                hiprt_scene_config->num_geom_types,
+                hiprt_scene_config->num_ray_types,
+                hiprt_scene_config->geometry_types_mask);
             for (size_t i = 0; i < hiprt_scene_config->intersect_fns.size(); ++i) {
-                buffer.fmt("// HIPRT fn[%u]: intersect=%s filter=%s\n",
-                           (uint32_t) i,
-                           hiprt_scene_config->intersect_fns[i].c_str(),
-                           hiprt_scene_config->filter_fns[i].c_str());
+                fmt("// HIPRT fn[$u]: intersect=$s filter=$s\n",
+                    (uint32_t) i,
+                    hiprt_scene_config->intersect_fns[i].c_str(),
+                    hiprt_scene_config->filter_fns[i].c_str());
             }
             if (!amd_kernel_device_source.empty()) {
-                buffer.put(amd_kernel_device_source.c_str(),
+                put(amd_kernel_device_source.c_str(),
                            amd_kernel_device_source.size());
-                buffer.put("\n");
+                put("\n");
             }
         }
 #endif
     } else {
-        buffer.put("\n");
+        put("\n");
     }
 
-    buffer.put(
+    put(
         "template <typename To, typename From>\n"
         "__device__ inline To drjit_bitcast(From value) {\n"
         "    union { From from; To to; } u;\n"
@@ -1887,15 +1797,15 @@ void jitc_amd_assemble(ThreadState *ts, ScheduledGroup group,
 
     size_t kernel_start = buffer.size();
 
-    buffer.put(
+    put(
         "extern \"C\" __global__ void drjit_^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^(void **params) {\n"
         "uint32_t r0 = (uint32_t) (blockIdx.x * blockDim.x + threadIdx.x);\n"
         "uint32_t size = (uint32_t) (uintptr_t) params[0];\n"
         "if (r0 >= size) return;\n");
     if (call_buffer.base_v)
-        buffer.fmt("uintptr_t r%u = (uintptr_t) params[%u];\n",
-                   call_buffer.base_reg, call_buffer.base_param_index);
-    buffer.put("\nbody:\n");
+        fmt("uintptr_t r$u = (uintptr_t) params[$u];\n",
+            call_buffer.base_reg, call_buffer.base_param_index);
+    put("\nbody:\n");
 
     for (uint32_t gi = group.start; gi != group.end; ++gi) {
         uint32_t index = schedule[gi].index;
@@ -1903,32 +1813,28 @@ void jitc_amd_assemble(ThreadState *ts, ScheduledGroup group,
         ParamType ptype = (ParamType) v->param_type;
 
         if (ptype == ParamType::Input) {
-            uint32_t slot = jitc_amd_param_slot(v);
-
             if (v->is_literal()) {
-                jitc_amd_emit_decl(v);
+                fmt("$t $v = ", v, v);
                 if ((VarType) v->type == VarType::Pointer)
-                    buffer.fmt("(uintptr_t) params[%u]", slot);
+                    fmt("(uintptr_t) params[$o]", v);
                 else
-                    jitc_amd_literal(v);
-                buffer.put(";\n");
+                    fmt("$l", v);
+                put(";\n");
                 continue;
             }
 
             if (v->is_array()) {
-                jitc_amd_render_array_memcpy_in(v, slot);
+                jitc_amd_render_array_memcpy_in(v);
                 continue;
             }
 
-            jitc_amd_emit_decl(v);
+            fmt("$t $v = ", v, v);
             if (v->size > 1) {
-                buffer.fmt("((const %s *) params[%u])[r0]",
-                           jitc_amd_type(v), slot);
+                fmt("((const $t *) params[$o])[r0]", v, v);
             } else {
-                buffer.fmt("*((const %s *) params[%u])",
-                           jitc_amd_type(v), slot);
+                fmt("*((const $t *) params[$o])", v, v);
             }
-            buffer.put(";\n");
+            put(";\n");
             continue;
         }
 
@@ -1936,18 +1842,15 @@ void jitc_amd_assemble(ThreadState *ts, ScheduledGroup group,
 
         if (ptype == ParamType::Output) {
             if (v->is_array()) {
-                jitc_amd_render_array_memcpy_out(v, jitc_amd_param_slot(v));
+                jitc_amd_render_array_memcpy_out(v);
                 continue;
             }
 
-            buffer.fmt("((%s *) params[%u])[r0] = ",
-                       jitc_amd_type(v), jitc_amd_param_slot(v));
-            jitc_amd_var(v);
-            buffer.put(";\n");
+            fmt("(($t *) params[$o])[r0] = $v;\n", v, v, v);
         }
     }
 
-    buffer.put("}\n");
+    put("}\n");
 
     if (!globals_map.empty()) {
         size_t suffix_start = buffer.size();
@@ -1956,9 +1859,9 @@ void jitc_amd_assemble(ThreadState *ts, ScheduledGroup group,
             for (auto &it : globals_map) {
                 if (it.first.type != type)
                     continue;
-                buffer.put('\n');
-                buffer.put(globals.get() + it.second.start, it.second.length);
-                buffer.put('\n');
+                put('\n');
+                put(globals.get() + it.second.start, it.second.length);
+                put('\n');
             }
         };
 
@@ -1981,8 +1884,8 @@ void jitc_amd_assemble(ThreadState *ts, ScheduledGroup group,
                         sig[sig_len - 1] == '\t'))
                     --sig_len;
 
-                buffer.put(sig, sig_len);
-                buffer.put(";\n");
+                put(sig, sig_len);
+                put(";\n");
             }
         };
 

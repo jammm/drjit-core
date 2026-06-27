@@ -209,6 +209,77 @@ static inline char *w_type(char *d, const char *row) {
     return d + (uint8_t) row[7];
 }
 
+// Append a fixed-width type-name table row whose final byte stores the length.
+static inline char *w_type(char *d, const char *row, size_t width) {
+    size_t len = (uint8_t) row[width - 1];
+    memcpy(d, row, len);
+    return d + len;
+}
+
+static inline char *w_i64(char *d, int64_t value) {
+    if (value < 0) {
+        *d++ = '-';
+        uint64_t magnitude = (uint64_t) (-(value + 1)) + 1;
+        return w_u64(d, magnitude);
+    } else {
+        return w_u64(d, (uint64_t) value);
+    }
+}
+
+static inline char *w_amd_literal(char *cur, const Variable *v) {
+    VarType vt = (VarType) v->type;
+    uint64_t literal = v->literal;
+
+    switch (vt) {
+        case VarType::Bool:
+            return literal ? w_strn(cur, "true", 4)
+                           : w_strn(cur, "false", 5);
+
+        case VarType::Float16:
+            cur = w_strn(cur, "__ushort_as_half((unsigned short) 0x", 36);
+            cur = w_x32(cur, (uint32_t) literal & 0xffffu);
+            return w_strn(cur, "u)", 2);
+
+        case VarType::Float32:
+            cur = w_strn(cur, "drjit_bits_to_float(0x", 22);
+            cur = w_x32(cur, (uint32_t) literal);
+            return w_strn(cur, "u)", 2);
+
+        case VarType::Float64:
+            cur = w_strn(cur, "drjit_bits_to_double(0x", 23);
+            cur = w_x64(cur, literal);
+            return w_strn(cur, "ull)", 4);
+
+        case VarType::Pointer:
+            cur = w_strn(cur, "(uintptr_t) 0x", 14);
+            cur = w_x64(cur, literal);
+            return w_strn(cur, "ull", 3);
+
+        case VarType::Int8:
+        case VarType::Int16:
+        case VarType::Int32:
+        case VarType::Int64:
+            *cur++ = '(';
+            cur = w_type(cur, type_name_amd[v->type], 16);
+            cur = w_strn(cur, ") ", 2);
+            return w_i64(cur, (int64_t) literal);
+
+        case VarType::UInt8:
+        case VarType::UInt16:
+        case VarType::UInt32:
+        case VarType::UInt64:
+            *cur++ = '(';
+            cur = w_type(cur, type_name_amd[v->type], 16);
+            cur = w_strn(cur, ") ", 2);
+            cur = w_u64(cur, literal);
+            return w_strn(cur, "ull", 3);
+
+        default:
+            jitc_fail("w_amd_literal(): unsupported literal type %u.",
+                      (uint32_t) vt);
+    }
+}
+
 // Copy plain characters from 'p' up to the next '$' (or 'end'),
 // advancing 8 bytes at a time using a SWAR test when possible.
 static inline char *w_run(char *d, const char *&p, const char *end) {
@@ -779,6 +850,93 @@ void StringBuffer::fmt_cuda(size_t nargs, size_t fmt_len, const char *fmt, ...) 
     if (unlikely(arg != nargs)) {
         fprintf(stderr,
                 "StringBuffer::fmt_cuda(): given %zu args, format string "
+                "accessed %zu (%s)\n", nargs, arg, fmt);
+        abort();
+    }
+
+    *cur = '\0';
+    m_cur = cur;
+}
+#endif
+
+#if defined(DRJIT_ENABLE_AMD)
+void StringBuffer::fmt_amd(size_t nargs, size_t fmt_len, const char *fmt, ...) {
+    va_list args2;
+    va_start(args2, fmt);
+
+    size_t bound = fmt_bound(fmt_len, nargs);
+    if (unlikely(!m_cur || m_cur + bound >= m_end))
+        m_cur = expand(m_cur, bound);
+
+    const char *p = fmt, *fmt_end = fmt + fmt_len;
+    char *cur = m_cur;
+    size_t arg = 0;
+    while (p < fmt_end) {
+        cur = w_run(cur, p, fmt_end);
+        if (p == fmt_end)
+            break;
+        ++p; // consume '$'
+
+        switch (*p++) {
+            case 'u': cur = w_u32(cur, va_arg(args2, uint32_t)); break;
+
+            case 'Q': cur = w_q64(cur, va_arg(args2, uint64_t)); break;
+
+            case 's': {
+                    const char *s = va_arg(args2, const char *);
+                    size_t rest = fmt_bound((size_t) (fmt_end - p), nargs - arg - 1);
+                    size_t len = strlen(s);
+                    if (unlikely(cur + len + rest >= m_end))
+                        cur = expand(cur, len + rest);
+                    cur = w_strn(cur, s, len);
+                }
+                break;
+
+            case 't': {
+                    const Variable *v = va_arg(args2, const Variable *);
+                    cur = w_type(cur, type_name_amd[v->type], 16);
+                }
+                break;
+
+            case 'b': {
+                    const Variable *v = va_arg(args2, const Variable *);
+                    cur = w_type(cur, type_name_amd_bin[v->type], 16);
+                }
+                break;
+
+            case 'v': {
+                    const Variable *v = va_arg(args2, const Variable *);
+                    *cur++ = 'r';
+                    cur = w_u32(cur, v->reg_index);
+                }
+                break;
+
+            case 'l': {
+                    const Variable *v = va_arg(args2, const Variable *);
+                    cur = w_amd_literal(cur, v);
+                }
+                break;
+
+            case 'o': {
+                    const Variable *v = va_arg(args2, const Variable *);
+                    cur = w_u32(cur, v->param_offset / (uint32_t) sizeof(void *));
+                }
+                break;
+
+            default:
+                fprintf(stderr,
+                        "StringBuffer::fmt_amd(): encountered unsupported "
+                        "character \"$%c\" in format string!\n", p[-1]);
+                abort();
+        }
+
+        ++arg;
+    }
+    va_end(args2);
+
+    if (unlikely(arg != nargs)) {
+        fprintf(stderr,
+                "StringBuffer::fmt_amd(): given %zu args, format string "
                 "accessed %zu (%s)\n", nargs, arg, fmt);
         abort();
     }

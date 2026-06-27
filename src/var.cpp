@@ -49,8 +49,8 @@ const char *type_name_short[(int) VarType::Count] {
 };
 
 // ------- NameTable tables for the StringFormatter -------
-// Note: entries must be shorter than 6 characters (or they
-// will be truncated.)
+// The default storage width is 8 bytes, where the final byte stores the entry
+// length. Wider tables are used when a backend needs longer type names.
 
 /// CUDA PTX type names
 const NameTable<(size_t) VarType::Count> type_name_ptx({
@@ -87,6 +87,21 @@ const NameTable<(size_t) VarType::Count> type_name_metal({
 const NameTable<(size_t) VarType::Count> type_name_metal_bin({
     "???",   "uchar", "???",   "uchar", "uchar", "ushort", "ushort", "uint",
     "uint",  "ulong", "ulong", "ulong", "???",   "ushort", "uint",   "uint"
+});
+
+/// AMD/HIP C++ type names.
+const NameTable<(size_t) VarType::Count, 16> type_name_amd({
+    "void",    "bool",     "???",     "int8_t",   "uint8_t",  "int16_t",
+    "uint16_t", "int32_t", "uint32_t", "int64_t",  "uint64_t", "uintptr_t",
+    "???",     "__half",   "float",   "double"
+});
+
+/// AMD/HIP binary view (used for bitcasts and bit-wise ops).
+/// Bool is 1 byte but we treat it as ``uint8_t`` for binary access.
+const NameTable<(size_t) VarType::Count, 16> type_name_amd_bin({
+    "???",      "uint8_t",  "???",      "uint8_t",  "uint8_t",  "uint16_t",
+    "uint16_t", "uint32_t", "uint32_t", "uint64_t", "uint64_t", "uint64_t",
+    "???",      "uint16_t", "uint32_t", "uint64_t"
 });
 
 /// Double size integer arrays for mul_hi()
